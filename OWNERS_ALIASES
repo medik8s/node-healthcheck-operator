@@ -2,7 +2,6 @@
 
 aliases:
   approvers:
-      - slintes
       - mshitrit
       - beekhof
       - razo7
@@ -17,7 +16,6 @@ aliases:
       - RanWurmbrand
 
   code-reviewers:
-      - slintes
       - mshitrit
       - beekhof
       - razo7
@@ -34,3 +32,4 @@ aliases:
   emeritus_approvers:
       - n1r1
       - rgolangh
+      - slintes
