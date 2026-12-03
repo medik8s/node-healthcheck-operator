@@ -1,5 +1,5 @@
 # Build the manager binary
-FROM quay.io/konveyor/builder:ubi9-latest AS builder
+FROM quay.io/konveyor/builder:ubi9-v1.26 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
