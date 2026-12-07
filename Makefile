@@ -37,7 +37,8 @@ DEFAULT_VERSION := 5.8.0
 VERSION ?= $(DEFAULT_VERSION)
 export VERSION
 # For the replaces field in the CSV, mandatory to be set for versioned builds! Should also not have the 'v' prefix.
-export PREVIOUS_VERSION ?= 0.12.1
+PREVIOUS_VERSION := $(or $(strip $(PREVIOUS_VERSION)),0.12.1)
+export PREVIOUS_VERSION
 # Lower bound for the skipRange field in the CSV, should be set to the oldest supported version
 SKIP_RANGE_LOWER ?= 0.1.0
 
@@ -407,6 +408,7 @@ bundle-k8s: bundle-base ## Generate bundle manifests and metadata for K8s commun
 	sed -r -i "s|containerImage: .*|containerImage: $(IMG)|;" ${CSV}
 
 	$(MAKE) add-community-edition-to-display-name
+	$(MAKE) add-replaces-field
 	$(MAKE) bundle-validate
 
 .PHONY: bundle-metrics
@@ -422,7 +424,7 @@ export ICON_BASE64 ?= ${DEFAULT_ICON_BASE64}
 bundle-update: yq ## update container image in the metadata
 	sed -i.bak "s|containerImage: .*|containerImage: $(IMG)|;" ${CSV} && rm ${CSV}.bak
 	# set skipRange conditionally to avoid malformed values in dev builds
-	@if [ -n "${SKIP_RANGE_LOWER}" ] && [ "${VERSION}" != "${DEFAULT_VERSION}" ] && [ "${VERSION}" != "${SKIP_RANGE_LOWER}" ]; then \
+	@if [ -n "${SKIP_RANGE_LOWER}" ] && [ "${VERSION}" != "${SKIP_RANGE_LOWER}" ]; then \
 		if ! printf '%s\n' "${SKIP_RANGE_LOWER}" "${VERSION}" | sort -V -C 2>/dev/null; then \
 			echo "Error: VERSION (${VERSION}) must be greater than SKIP_RANGE_LOWER (${SKIP_RANGE_LOWER})"; \
 			exit 1; \
