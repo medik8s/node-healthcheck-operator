@@ -53,7 +53,7 @@ metadata:
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/medik8s/node-healthcheck-operator
     support: Medik8s
-  name: node-healthcheck-operator.v99.9.9
+  name: medik8s-node-healthcheck-operator.v99.9.9
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -701,7 +701,6 @@ spec:
     name: Medik8s
     url: https://github.com/medik8s
   version: 99.9.9
-  replaces: node-healthcheck-operator.v5.8.0
   webhookdefinitions:
   - admissionReviewVersions:
     - v1
