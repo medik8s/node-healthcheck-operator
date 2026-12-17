@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"time"
 
 	// +kubebuilder:scaffold:imports
@@ -31,8 +32,6 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	pkgruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -55,7 +54,6 @@ import (
 	consolev1 "github.com/openshift/api/console/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 	operatorv1 "github.com/openshift/api/operator/v1"
-	openshifttls "github.com/openshift/controller-runtime-common/pkg/tls"
 
 	remediationv1alpha1 "github.com/medik8s/node-healthcheck-operator/v5/api/v1alpha1"
 	controller "github.com/medik8s/node-healthcheck-operator/v5/internal/controller"
@@ -66,6 +64,7 @@ import (
 	"github.com/medik8s/node-healthcheck-operator/v5/internal/controller/resources"
 	"github.com/medik8s/node-healthcheck-operator/v5/internal/metrics"
 	metricstls "github.com/medik8s/node-healthcheck-operator/v5/internal/metrics/tls"
+	"github.com/medik8s/node-healthcheck-operator/v5/internal/tlspolicy"
 	webhookv1alpha1 "github.com/medik8s/node-healthcheck-operator/v5/internal/webhook/v1alpha1"
 	"github.com/medik8s/node-healthcheck-operator/v5/version"
 )
@@ -143,35 +142,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Fetch the TLS profile from the APIServer resource
-	isOpenShift := true
 	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer fetchCancel()
-	tlsProfile, err := openshifttls.FetchAPIServerTLSProfile(fetchCtx, setupClient)
+	policy, err := tlspolicy.Load(fetchCtx, setupClient)
+	fetchCancel()
 	if err != nil {
-		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-			setupLog.Info("Not on OpenShift, using default TLS settings")
-			isOpenShift = false
-		} else {
-			setupLog.Error(err, "failed to fetch TLS profile")
-			os.Exit(1)
-		}
+		setupLog.Error(err, "unable to load TLS policy")
+		os.Exit(1)
 	}
-
-	// Create the TLS configuration function for the server endpoints
-	if isOpenShift {
-		tlsConfig, unsupported := openshifttls.NewTLSConfigFromProfile(tlsProfile)
-		if len(unsupported) > 0 {
-			setupLog.Info("Unsupported TLS ciphers ignored", "ciphers", unsupported)
-		}
-		tlsOpts = append(tlsOpts, tlsConfig)
+	webhookTLSOpts := slices.Clone(tlsOpts)
+	if policy != nil {
+		webhookTLSOpts = append(webhookTLSOpts, policy.Configure)
 	}
 
 	// Build metrics options, conditionally enabling mTLS when TLS cert files
 	// are present (OpenShift service-serving-cert-signer provides them)
 	metricsOpts := server.Options{
 		BindAddress: metricsAddr,
-		TLSOpts:     tlsOpts,
+		TLSOpts:     slices.Clone(tlsOpts),
 	}
 
 	kubeClient, err := kubernetes.NewForConfig(cfg)
@@ -188,6 +175,11 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "unable to configure metrics mTLS")
 		os.Exit(1)
+	}
+
+	// Wrap the dynamic client CA callback installed by ConfigureMTLS.
+	if policy != nil {
+		metricsOpts.TLSOpts = append(metricsOpts.TLSOpts, policy.Configure)
 	}
 
 	// On vanilla K8s (no mTLS certs), use bearer-token authn/authz via
@@ -209,15 +201,14 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "e1f13584.medik8s.io",
-		WebhookServer:          getWebhookServer(tlsOpts, setupLog),
+		WebhookServer:          getWebhookServer(webhookTLSOpts, setupLog),
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
 
-	mgrCtx, mgrCtxCancel := context.WithCancel(ctrl.SetupSignalHandler())
-	defer mgrCtxCancel()
+	mgrCtx := ctrl.SetupSignalHandler()
 
 	caps, err := cluster.NewCapabilities(mgr.GetConfig(), mgr.GetAPIReader(), setupLog, mgrCtx)
 	if err != nil {
@@ -287,19 +278,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Set up the TLS security profile watcher controller.
-	// This will trigger a graceful shutdown when the TLS profile changes
-	if isOpenShift {
-		watcher := &openshifttls.SecurityProfileWatcher{
-			Client:                mgr.GetClient(),
-			InitialTLSProfileSpec: tlsProfile,
-			OnProfileChange: func(_ context.Context, _, _ configv1.TLSProfileSpec) {
-				setupLog.Info("TLS profile changed, restarting")
-				mgrCtxCancel()
-			},
-		}
-		if err := watcher.SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to set up TLS profile watcher")
+	if policy != nil {
+		if err := policy.Watch(mgr); err != nil {
+			setupLog.Error(err, "unable to watch TLS policy")
 			os.Exit(1)
 		}
 	}
