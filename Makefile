@@ -37,7 +37,7 @@ DEFAULT_VERSION := 5.8.1
 VERSION ?= $(DEFAULT_VERSION)
 export VERSION
 # For the replaces field in the CSV, mandatory to be set for versioned builds! Should also not have the 'v' prefix.
-export PREVIOUS_VERSION ?= 0.12.1
+export PREVIOUS_VERSION ?= 5.8.0
 # Lower bound for the skipRange field in the CSV, should be set to the oldest supported version
 SKIP_RANGE_LOWER ?= 0.1.0
 
