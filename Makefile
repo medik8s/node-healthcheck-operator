@@ -30,7 +30,7 @@ ENVTEST_K8S_VERSION = 1.34
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-DEFAULT_VERSION := 0.0.1
+DEFAULT_VERSION := 0.12.3
 # Let CI set VERSION based on git tags. But heads up, VERSION should not have the 'v' prefix!
 export VERSION ?= $(DEFAULT_VERSION)
 # For the replaces field in the CSV, mandatory to be set for versioned builds! Should also not have the 'v' prefix.
@@ -422,7 +422,7 @@ bundle-scorecard: operator-sdk ## Run scorecard tests
 
 .PHONY: bundle-reset
 bundle-reset: ## Revert all version or build date related changes
-	VERSION=0.0.1 $(MAKE) manifests bundle-k8s
+	VERSION=$(DEFAULT_VERSION) $(MAKE) manifests bundle-k8s
 	# empty creation date
 	sed -r -i "s|createdAt: .*|createdAt: \"\"|;" ${CSV}
 	# delete replaces field
