@@ -10,7 +10,7 @@ resources:
 images:
 - name: controller
   newName: quay.io/medik8s/node-healthcheck-operator
-  newTag: latest
+  newTag: v0.11.2
 - name: kube-rbac-proxy
   newName: quay.io/brancz/kube-rbac-proxy
   newTag: v0.15.0

@@ -35,7 +35,7 @@ DEFAULT_VERSION := 0.11.2
 # Let CI set VERSION based on git tags. But heads up, VERSION should not have the 'v' prefix!
 export VERSION ?= $(DEFAULT_VERSION)
 # For the replaces field in the CSV, mandatory to be set for versioned builds! Should also not have the 'v' prefix.
-export PREVIOUS_VERSION ?= $(DEFAULT_VERSION)
+export PREVIOUS_VERSION ?= $(if $(filter $(DEFAULT_VERSION),$(VERSION)),0.11.1)
 # Lower bound for the skipRange field in the CSV, should be set to the oldest supported version
 export SKIP_RANGE_LOWER ?= "0.1.0"
 
@@ -69,16 +69,8 @@ IMAGE_REGISTRY ?= quay.io/medik8s
 # Image base URL of the console plugin
 CONSOLE_PLUGIN_IMAGE_BASE ?= quay.io/medik8s/node-remediation-console
 
-# For the default version, use 'latest' image tags.
-# Otherwise version prefixed with 'v'
-ifeq ($(VERSION), $(DEFAULT_VERSION))
-IMAGE_TAG = latest
-CONSOLE_PLUGIN_TAG ?= latest
-else
 IMAGE_TAG = v$(VERSION)
-# always release the console with the same tag as NHC and the other way around!
 CONSOLE_PLUGIN_TAG ?= v$(VERSION)
-endif
 export IMAGE_TAG
 
 # Image URL of the console plugin
@@ -331,16 +323,11 @@ add-console-plugin-annotation: ## Add console-plugin annotation to the CSV
 
 .PHONY: add-replaces-field
 add-replaces-field: ## Add replaces field to the CSV
-	# add replaces field when building versioned bundle
-	@if [ $(VERSION) != $(DEFAULT_VERSION) ]; then \
-		if [ $(PREVIOUS_VERSION) == $(DEFAULT_VERSION) ]; then \
-			echo "Error: PREVIOUS_VERSION must be set for versioned builds"; \
-			exit 1; \
-		else \
-		  	# preferring sed here, in order to have "replaces" near "version" \
-			sed -r -i "/  version: $(VERSION)/ a\  replaces: $(OPERATOR_NAME).v$(PREVIOUS_VERSION)" ${CSV}; \
-		fi \
+	@if [ -z "$(PREVIOUS_VERSION)" ] || [ "$(PREVIOUS_VERSION)" = "$(VERSION)" ]; then \
+		echo "Error: PREVIOUS_VERSION must identify a different release"; \
+		exit 1; \
 	fi
+	sed -r -i "/^  replaces: /d; /^  version: $(VERSION)$$/a\\  replaces: $(OPERATOR_NAME).v$(PREVIOUS_VERSION)" ${CSV}
 
 .PHONY: add-community-edition-to-display-name
 add-community-edition-to-display-name: ## Add the "Community Edition" suffix to the display name
