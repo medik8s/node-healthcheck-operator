@@ -105,7 +105,7 @@ jobs:
     - name: Build NHC
       run: |
         export NHC_SKIP_TEST=true
-        make container-build-k8s container-push
+        make IMAGE_TAG=latest CONSOLE_PLUGIN_TAG=latest container-build-k8s container-push
         # make operator-sdk findable...
         cp ./bin/operator-sdk /usr/local/bin/
 

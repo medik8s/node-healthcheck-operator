@@ -16,7 +16,7 @@ on:
        required: true
      previous_version:
        description: "The previous version, used for the CVS's `replaces` field, without the leading `v`"
-       required: false
+       required: true
      skip_range_lower:
        description: "Lower bound for the skipRange field in the CSV, should be set to the oldest supported version, without the leading `v`"
        required: true
