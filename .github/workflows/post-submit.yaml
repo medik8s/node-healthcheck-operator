@@ -31,7 +31,7 @@ jobs:
           registry: quay.io
 
       - name: Build and push CSV version v0.0.1 with latest images
-        run: make container-build-k8s container-push
+        run: make IMAGE_TAG=latest CONSOLE_PLUGIN_TAG=latest container-build-k8s container-push
 
       - name: Build and push index image with versioned NHC + SNR images
         # broken atm because of mandatory previous release...

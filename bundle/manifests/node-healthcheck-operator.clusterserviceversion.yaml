@@ -523,7 +523,7 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.name
-                image: quay.io/medik8s/node-healthcheck-operator:latest
+                image: quay.io/medik8s/node-healthcheck-operator:v0.12.3
                 lifecycle:
                   postStart:
                     exec:
