@@ -369,6 +369,7 @@ bundle-ocp: yq bundle-base ## Generate bundle manifests and metadata for OCP, th
 .PHONY: bundle-ocp-ci
 bundle-ocp-ci: yq ## Generate OCP bundle for CI, without overriding the image pull-spec (CI only)
 	IMG="$(shell $(YQ) -r '.metadata.annotations.containerImage' ${CSV})" \
+	CONSOLE_PLUGIN_TAG=latest \
 		$(MAKE) bundle-ocp
 
 .PHONY: bundle-k8s
