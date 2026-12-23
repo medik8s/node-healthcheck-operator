@@ -43,17 +43,17 @@ metadata:
       ]
     capabilities: Basic Install
     categories: OpenShift Optional
-    containerImage: quay.io/medik8s/node-healthcheck-operator:v0.0.1
+    containerImage: quay.io/medik8s/node-healthcheck-operator:v0.10.5
     createdAt: ""
     description: Detect failed Nodes and trigger remediation with a remediation operator.
-    olm.skipRange: '>=0.0.1'
+    olm.skipRange: '>=0.0.1 <0.10.5'
     operatorframework.io/suggested-namespace: openshift-workload-availability
     operatorframework.io/suggested-namespace-template: '{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"openshift-workload-availability","annotations":{"openshift.io/node-selector":""}}}'
     operators.operatorframework.io/builder: operator-sdk-v1.37.0
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v3
     repository: https://github.com/medik8s/node-healthcheck-operator
     support: Medik8s
-  name: node-healthcheck-operator.v0.0.1
+  name: node-healthcheck-operator.v0.10.5
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -539,7 +539,7 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.namespace
-                image: quay.io/medik8s/node-healthcheck-operator:latest
+                image: quay.io/medik8s/node-healthcheck-operator:v0.10.5
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -655,7 +655,7 @@ spec:
   provider:
     name: Medik8s
     url: https://github.com/medik8s
-  version: 0.0.1
+  version: 0.10.5
   webhookdefinitions:
   - admissionReviewVersions:
     - v1
