@@ -409,8 +409,6 @@ bundle-reset: ## Revert all version or build date related changes
 	VERSION=$(DEFAULT_VERSION) $(MAKE) manifests bundle-k8s
 	# empty creation date
 	sed -r -i "s|createdAt: .*|createdAt: \"\"|;" ${CSV}
-	# delete replaces field
-	sed -r -i "/replaces:.*/d" ${CSV}
 
 .PHONY: bundle-build-ocp
 bundle-build-ocp: bundle-ocp bundle-update ## Build the bundle image for OCP.

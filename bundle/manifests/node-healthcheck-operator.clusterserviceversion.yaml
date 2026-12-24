@@ -657,6 +657,7 @@ spec:
   provider:
     name: Medik8s
     url: https://github.com/medik8s
+  replaces: node-healthcheck-operator.v0.11.1
   version: 0.11.2
   webhookdefinitions:
   - admissionReviewVersions:
