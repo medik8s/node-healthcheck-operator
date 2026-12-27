@@ -1792,7 +1792,7 @@ var _ = Describe("Node Health Check CR", func() {
 					}, "5s", "200ms").Should(Succeed())
 				}
 
-				replaceNode := func() *v1.Node {
+				replaceNode := func(whilePaused ...func()) *v1.Node {
 					setPauseRequests("node replacement")
 					Eventually(func(g Gomega) {
 						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
@@ -1803,6 +1803,9 @@ var _ = Describe("Node Health Check CR", func() {
 					node := newNode(unhealthyNodeName, v1.NodeReady, v1.ConditionUnknown, false, true).(*v1.Node)
 					createObjects(node)
 					Expect(string(node.GetUID())).ToNot(Equal(oldCR.GetAnnotations()[commonannotations.NodeUIDAnnotation]))
+					for _, f := range whilePaused {
+						f()
+					}
 					setPauseRequests()
 					return node
 				}
@@ -1845,6 +1848,36 @@ var _ = Describe("Node Health Check CR", func() {
 
 				It("it should replace the CR", func() {
 					node := replaceNode()
+					expectNewCR(node)
+				})
+
+				It("it should not time out the new CR based on the start time of the old one", func() {
+					node := replaceNode(func() {
+						By("deleting the old CR, but keeping its status, as if the status update failed")
+						Expect(k8sClient.Delete(context.Background(), oldCR)).To(Succeed())
+						Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+						Expect(underTest.Status.UnhealthyNodes).To(HaveLen(1))
+						Expect(underTest.Status.UnhealthyNodes[0].Remediations).To(HaveLen(1))
+						underTest.Status.UnhealthyNodes[0].Remediations[0].Started = metav1.NewTime(time.Now().Add(-time.Hour))
+						Expect(k8sClient.Status().Update(context.Background(), underTest)).To(Succeed())
+					})
+
+					By("simulating remediator by updating the new CR, which triggers a reconcile")
+					Eventually(func(g Gomega) {
+						newCR := findRemediationCRForNHC(unhealthyNodeName, underTest)
+						g.Expect(newCR).ToNot(BeNil())
+						ann := newCR.GetAnnotations()
+						ann["medik8s.io/dummy"] = ""
+						newCR.SetAnnotations(ann)
+						g.Expect(k8sClient.Update(context.Background(), newCR)).To(Succeed())
+					}, "5s", "200ms").Should(Succeed())
+
+					By("ensuring that the new CR isn't timed out")
+					Consistently(func(g Gomega) {
+						newCR := findRemediationCRForNHC(unhealthyNodeName, underTest)
+						g.Expect(newCR).ToNot(BeNil())
+						g.Expect(newCR.GetAnnotations()).ToNot(HaveKey(commonannotations.NhcTimedOut))
+					}, "2s", "200ms").Should(Succeed())
 					expectNewCR(node)
 				})
 
