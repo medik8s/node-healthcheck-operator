@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -267,7 +268,7 @@ func (r *NodeHealthCheckReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return result, nil
 	}
 
-	// Delete orphaned CRs: they have no node, and Succeeded and NodeNameChangeExpected conditions set to True.
+	// Delete orphaned CRs: they have no node, or their node was replaced by another one with the same name.
 	// This happens e.g. on cloud providers with Machine Deletion remediation: the broken node will be deleted and
 	// a new node created, with a new name, and no relationship to the old node
 	if err = r.deleteOrphanedRemediationCRs(nhc, append(notMatchingNodes, append(soonMatchingNodes, matchingNodes...)...), resourceManager, log); err != nil {
@@ -469,38 +470,23 @@ func (r *NodeHealthCheckReconciler) matchesUnhealthyConditions(nhc *remediationv
 }
 
 func (r *NodeHealthCheckReconciler) deleteOrphanedRemediationCRs(nhc *remediationv1alpha1.NodeHealthCheck, allNodes []v1.Node, rm resources.Manager, log logr.Logger) error {
+	nodesWithCurrentCR := make(map[string]bool)
 	orphanedRemediationCRs, err := rm.ListRemediationCRs(utils.GetAllRemediationTemplates(nhc), func(cr unstructured.Unstructured) bool {
-		// skip already deleted CRs
-		if cr.GetDeletionTimestamp() != nil {
-			return false
-		}
-
 		// skip CRs we don't own
 		if !resources.IsOwner(&cr, nhc) {
 			return false
 		}
 
-		// check conditions
-		// for some remediators (e.g. MDR) node deletion is expected. If so, wait until they are succeeded.
-		// for all other remediators, we can delete the CRs immediately after node deletion
-		permanentNodeDeletionExpectedCondition := getCondition(&cr, commonconditions.PermanentNodeDeletionExpectedType, log)
-		permanentNodeDeletionExpected := permanentNodeDeletionExpectedCondition != nil && permanentNodeDeletionExpectedCondition.Status == metav1.ConditionTrue
-		succeededCondition := getCondition(&cr, commonconditions.SucceededType, log)
-		succeeded := succeededCondition != nil && succeededCondition.Status == metav1.ConditionTrue
-		if permanentNodeDeletionExpected && !succeeded {
-			// node deletion is expected, but remediation not succeeded yet
-			return false
-		}
-
 		// check if node exists
 		for _, node := range allNodes {
-			if node.GetName() == utils.GetNodeNameFromCR(cr) {
-				// node still exists
+			if node.GetName() == utils.GetNodeNameFromCR(cr) && !isForReplacedNode(&cr, &node) {
+				nodesWithCurrentCR[node.GetName()] = true
 				return false
 			}
 		}
 
-		return true
+		// skip already deleted CRs, and CRs which still wait for node deletion
+		return cr.GetDeletionTimestamp() == nil && !isNodeDeletionPending(&cr, log)
 	})
 	if err != nil {
 		log.Error(err, "failed to check for orphaned remediation CRs")
@@ -515,17 +501,20 @@ func (r *NodeHealthCheckReconciler) deleteOrphanedRemediationCRs(nhc *remediatio
 	for _, cr := range orphanedRemediationCRs {
 		nodeName := utils.GetNodeNameFromCR(cr)
 		// do some housekeeping first. When the CRs are deleted, we never get back here...
-		if err := rm.CleanUp(nodeName, false); err != nil {
-			log.Error(err, "failed to clean up orphaned node", "node", nodeName)
-			return err
+		// But keep lease and status when they belong to an ongoing remediation of a new node with the same name.
+		if !nodesWithCurrentCR[nodeName] {
+			if err := rm.CleanUp(nodeName, false); err != nil {
+				log.Error(err, "failed to clean up orphaned node", "node", nodeName)
+				return err
+			}
+			resources.UpdateStatusNodeHealthy(nodeName, nhc)
 		}
-		resources.UpdateStatusNodeHealthy(nodeName, nhc)
 
 		if deleted, err := rm.DeleteRemediationCR(&cr, nhc); err != nil {
 			log.Error(err, "failed to delete orphaned remediation CR", "name", cr.GetName())
 			return err
 		} else if deleted {
-			log.Info("deleted orphaned remediation CR", "name", cr.GetName(), "for deleted node", nodeName)
+			log.Info("deleted orphaned remediation CR", "name", cr.GetName(), "node", nodeName)
 		}
 
 	}
@@ -558,6 +547,11 @@ func (r *NodeHealthCheckReconciler) remediate(ctx context.Context, node *v1.Node
 		}
 		return nil, errors.Wrapf(err, "failed to get current template")
 	}
+
+	if postpone, requeueIn, err := r.waitForReplacedNodeCR(node, nhc, rm, currentTemplate, timeout); err != nil || postpone {
+		return requeueIn, err
+	}
+
 	generatedRemediationCR, err := rm.GenerateRemediationCRForNode(node, nhc, currentTemplate)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to generate remediation CR")
@@ -684,6 +678,73 @@ func (r *NodeHealthCheckReconciler) remediate(ctx context.Context, node *v1.Node
 
 	// try next remediation asap
 	return ptr.To(1 * time.Second), nil
+}
+
+// waitForReplacedNodeCR returns true if remediation needs to be postponed, because the CR of a replaced node with the same name still exists.
+// That CR must not be reused, but e.g. finalizers can keep it for a while after its deletion.
+// If there is a next escalating remediation, it takes over after the timeout of the current one.
+func (r *NodeHealthCheckReconciler) waitForReplacedNodeCR(node *v1.Node, nhc *remediationv1alpha1.NodeHealthCheck, rm resources.Manager, template *unstructured.Unstructured, timeout *time.Duration) (bool, *time.Duration, error) {
+	log := utils.GetLogWithNHC(r.Log, nhc)
+
+	templateRef := &v1.ObjectReference{
+		APIVersion: template.GetAPIVersion(),
+		Kind:       template.GetKind(),
+		Namespace:  template.GetNamespace(),
+		Name:       template.GetName(),
+	}
+	replacedNodeCRs, err := rm.ListRemediationCRs([]*v1.ObjectReference{templateRef}, func(cr unstructured.Unstructured) bool {
+		return utils.GetNodeNameFromCR(cr) == node.GetName() && resources.IsOwner(&cr, nhc) &&
+			isForReplacedNode(&cr, node) && !isNodeDeletionPending(&cr, log)
+	})
+	if err != nil {
+		return false, nil, errors.Wrapf(err, "failed to check for remediation CR of a replaced node")
+	}
+	if len(replacedNodeCRs) == 0 {
+		return false, nil, nil
+	}
+	replacedNodeCR := &replacedNodeCRs[0]
+
+	msg := fmt.Sprintf("Postponed remediation of node %s, because the remediation CR of a replaced node with the same name isn't gone yet", node.GetName())
+
+	if !hasNextRemediation(nhc, template) {
+		// there is no alternative to waiting, the CR watch triggers a reconcile when the CR is gone
+		log.Info(msg, "CR name", replacedNodeCR.GetName())
+		commonevents.NormalEvent(r.Recorder, nhc, utils.EventReasonRemediationSkipped, msg)
+		return true, nil, nil
+	}
+
+	now := metav1.Time{Time: currentTime()}
+	waitingSince := now
+	if deletionTimestamp := replacedNodeCR.GetDeletionTimestamp(); deletionTimestamp != nil {
+		waitingSince = *deletionTimestamp
+	}
+
+	if timeoutAt := waitingSince.Add(*timeout); !now.After(timeoutAt) {
+		log.Info(msg, "CR name", replacedNodeCR.GetName())
+		commonevents.NormalEvent(r.Recorder, nhc, utils.EventReasonRemediationSkipped, msg)
+		return true, ptr.To(timeoutAt.Sub(now.Time) + 1*time.Second), nil
+	}
+
+	log.Info("remediation timed out, remediation CR of a replaced node with the same name isn't gone yet", "CR name", replacedNodeCR.GetName())
+	// signal the remediator of the replaced node to stop
+	if !remediationSucceeded(replacedNodeCR, log) {
+		if err := r.addTimeOutAnnotation(rm, replacedNodeCR, now); err != nil {
+			return false, nil, err
+		}
+	}
+	// update status (important to do this after CR update, else we won't retry that update in case of error)
+	resources.UpdateStatusRemediationStarted(node, nhc, replacedNodeCR)
+	startedRemediation := resources.FindStatusRemediation(node, nhc, func(r *remediationv1alpha1.Remediation) bool {
+		return r.Resource.GroupVersionKind() == replacedNodeCR.GroupVersionKind() &&
+			(r.TemplateName == "" || r.TemplateName == template.GetName())
+	})
+	if startedRemediation == nil {
+		return false, nil, errors.New("failed to find started remediation in status for handling timeout")
+	}
+	startedRemediation.TimedOut = &now
+
+	// try next remediation asap
+	return true, ptr.To(1 * time.Second), nil
 }
 
 func (r *NodeHealthCheckReconciler) addTimeOutAnnotation(rm resources.Manager, remediationCR *unstructured.Unstructured, now metav1.Time) error {
@@ -867,6 +928,31 @@ func (r *NodeHealthCheckReconciler) isRemediatingNode(unhealthyNodes []*remediat
 
 func getTimeoutAt(remediation *remediationv1alpha1.Remediation, configuredTimeout *time.Duration) time.Time {
 	return remediation.Started.Add(*configuredTimeout)
+}
+
+// hasNextRemediation returns true if there is another escalating remediation after the one with the given template.
+func hasNextRemediation(nhc *remediationv1alpha1.NodeHealthCheck, template *unstructured.Unstructured) bool {
+	remediations := nhc.Spec.EscalatingRemediations
+	current := slices.IndexFunc(remediations, func(r remediationv1alpha1.EscalatingRemediation) bool {
+		return r.RemediationTemplate.GroupVersionKind() == template.GroupVersionKind() && r.RemediationTemplate.Name == template.GetName()
+	})
+	return current >= 0 && slices.ContainsFunc(remediations, func(r remediationv1alpha1.EscalatingRemediation) bool {
+		return r.Order > remediations[current].Order
+	})
+}
+
+// isForReplacedNode returns true if the CR was created for a node which was replaced by the given node with the same name.
+// CRs created by older versions have no node UID annotation, they are considered to belong to the given node.
+func isForReplacedNode(remediationCR *unstructured.Unstructured, node *v1.Node) bool {
+	nodeUID, exists := remediationCR.GetAnnotations()[commonannotations.NodeUIDAnnotation]
+	return exists && nodeUID != string(node.GetUID())
+}
+
+// isNodeDeletionPending returns true if the remediator (e.g. MDR) expects node deletion, but didn't succeed yet.
+// CRs of all other remediators can be deleted immediately after node deletion.
+func isNodeDeletionPending(remediationCR *unstructured.Unstructured, log logr.Logger) bool {
+	condition := getCondition(remediationCR, commonconditions.PermanentNodeDeletionExpectedType, log)
+	return condition != nil && condition.Status == metav1.ConditionTrue && !remediationSucceeded(remediationCR, log)
 }
 
 func remediationFailed(remediationCR *unstructured.Unstructured, log logr.Logger) bool {

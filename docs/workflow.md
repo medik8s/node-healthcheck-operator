@@ -39,9 +39,9 @@ when debugging issues, since many steps can potentially fail. See also our
 
 ### Remediation providers responsibility
 
-NHC automatically detects when a node has been deleted and cleans up the
-corresponding remediation CR. The remediation provider **should not** delete
-the remediation CR itself.
+NHC automatically detects when a node has been deleted, or replaced by another
+node with the same name, and cleans up the corresponding remediation CR. The
+remediation provider **should not** delete the remediation CR itself.
 
 However, if the remediator's remediation strategy involves **permanent node
 deletion** (e.g. Machine Deletion Remediation), it must signal this to NHC by
@@ -53,6 +53,14 @@ When this condition is present, NHC will wait until the remediator also sets the
 `Succeeded` condition to `True` before deleting the orphaned remediation CR. For
 remediators that do **not** set `PermanentNodeDeletionExpected`, NHC deletes the
 CR immediately after the node disappears.
+
+A replaced node is detected by comparing its UID with the
+`remediation.medik8s.io/node-uid` annotation of the remediation CR. If the new
+node is unhealthy as well, NHC creates a new remediation CR for it as soon as the
+old one is gone. Finalizers on the old CR delay that. With escalating
+remediations, NHC tries the next one when the timeout of the current remediation
+is over, counted from the deletion of the old CR. If there is no next one, it
+keeps waiting.
 
 Remediators can set the following conditions on the remediation CR to
 communicate remediation progress to NHC. The condition type constants are

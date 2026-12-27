@@ -244,6 +244,183 @@ var _ = Describe("Node Health Check CR", func() {
 		})
 	})
 
+	Context("Remediation CR of a replaced node", func() {
+		DescribeTable("hasNextRemediation", func(orders []int, currentOrder int, expected bool) {
+			nhc := newNodeHealthCheck()
+			nhc.Spec.RemediationTemplate = nil
+			for _, order := range orders {
+				nhc.Spec.EscalatingRemediations = append(nhc.Spec.EscalatingRemediations, v1alpha1.EscalatingRemediation{
+					RemediationTemplate: v1.ObjectReference{
+						APIVersion: InfraRemediationAPIVersion,
+						Kind:       InfraRemediationTemplateKind,
+						Name:       fmt.Sprintf("template-%d", order),
+					},
+					Order: order,
+				})
+			}
+			template := newTestRemediationTemplateCR(InfraRemediationKind, MachineNamespace, fmt.Sprintf("template-%d", currentOrder))
+			Expect(hasNextRemediation(nhc, template)).To(Equal(expected))
+		},
+			Entry("without escalating remediations", nil, 1, false),
+			Entry("with a single one", []int{1}, 1, false),
+			Entry("with the first one", []int{1, 2, 3}, 1, true),
+			Entry("with one in the middle", []int{1, 2, 3}, 2, true),
+			Entry("with the last one", []int{1, 2, 3}, 3, false),
+			Entry("with the last one in unsorted order", []int{3, 1, 2}, 3, false),
+			Entry("with the first one in unsorted order", []int{3, 1, 2}, 1, true),
+		)
+
+		It("hasNextRemediation distinguishes templates of different kinds with the same name", func() {
+			nhc := newNodeHealthCheck()
+			nhc.Spec.RemediationTemplate = nil
+			for i, kind := range []string{InfraRemediationKind, "Metal3Remediation"} {
+				nhc.Spec.EscalatingRemediations = append(nhc.Spec.EscalatingRemediations, v1alpha1.EscalatingRemediation{
+					RemediationTemplate: v1.ObjectReference{APIVersion: InfraRemediationAPIVersion, Kind: kind + "Template", Name: "default"},
+					Order:               i,
+				})
+			}
+			Expect(hasNextRemediation(nhc, newTestRemediationTemplateCR(InfraRemediationKind, MachineNamespace, "default"))).To(BeTrue())
+			Expect(hasNextRemediation(nhc, newTestRemediationTemplateCR("Metal3Remediation", MachineNamespace, "default"))).To(BeFalse())
+		})
+
+		It("is deleted regardless of healthyDelay", func() {
+			nhc := newNodeHealthCheck()
+			node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a", UID: "new-uid"}}
+
+			cr := newRemediationCRForNHC(node.Name, nhc)
+			ann := cr.GetAnnotations()
+			ann[commonannotations.NodeUIDAnnotation] = "old-uid"
+			cr.SetAnnotations(ann)
+			Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cr))).To(Succeed())
+			})
+
+			r := &NodeHealthCheckReconciler{Client: k8sClient, Log: controllerruntime.Log, Recorder: fakeRecorder}
+			leaseManager, err := resources.NewLeaseManager(k8sClient, "test", controllerruntime.Log)
+			Expect(err).ToNot(HaveOccurred())
+			delayCtx := context.WithValue(ctx, resources.HealthyDelayContextKey, -1*time.Second)
+			rm := resources.NewManager(k8sClient, delayCtx, controllerruntime.Log, false, leaseManager, fakeRecorder)
+
+			Expect(r.deleteOrphanedRemediationCRs(nhc, []v1.Node{node}, rm, controllerruntime.Log)).To(Succeed())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), cr))).To(BeTrue())
+		})
+
+		DescribeTable("waitForReplacedNodeCR", func(crNodeName string, crNodeUID string, crOwner string, expectWait bool) {
+			nhc := newNodeHealthCheck()
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a", UID: "new-uid"}}
+
+			owner := nhc.DeepCopy()
+			owner.SetName(crOwner)
+			cr := newRemediationCRForNHC(crNodeName, owner)
+			ann := cr.GetAnnotations()
+			ann[commonannotations.NodeUIDAnnotation] = crNodeUID
+			cr.SetAnnotations(ann)
+			Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cr))).To(Succeed())
+			})
+
+			r := &NodeHealthCheckReconciler{Client: k8sClient, Log: controllerruntime.Log, Recorder: fakeRecorder}
+			rm := resources.NewManager(k8sClient, ctx, controllerruntime.Log, false, nil, fakeRecorder)
+			templateRef := nhc.Spec.RemediationTemplate
+			template := newTestRemediationTemplateCR(InfraRemediationKind, templateRef.Namespace, templateRef.Name)
+
+			wait, requeueIn, err := r.waitForReplacedNodeCR(node, nhc, rm, template, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(wait).To(Equal(expectWait))
+			Expect(requeueIn).To(BeNil())
+		},
+			Entry("waits for own CR of the replaced node", "worker-a", "old-uid", "test", true),
+			Entry("ignores CR of the current node", "worker-a", "new-uid", "test", false),
+			Entry("ignores CR of another node", "worker-b", "old-uid", "test", false),
+			Entry("ignores CR of another owner", "worker-a", "old-uid", "other", false),
+		)
+
+		It("waitForReplacedNodeCR waits for the full timeout when deletion of the CR isn't visible yet", func() {
+			nhc := newNodeHealthCheck()
+			firstTemplateRef := nhc.Spec.RemediationTemplate
+			secondTemplateRef := firstTemplateRef.DeepCopy()
+			secondTemplateRef.Kind = "Metal3RemediationTemplate"
+			nhc.Spec.RemediationTemplate = nil
+			nhc.Spec.EscalatingRemediations = []v1alpha1.EscalatingRemediation{
+				{RemediationTemplate: *firstTemplateRef, Order: 0},
+				{RemediationTemplate: *secondTemplateRef, Order: 1},
+			}
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a", UID: "new-uid"}}
+
+			cr := newRemediationCRForNHC(node.Name, nhc)
+			ann := cr.GetAnnotations()
+			ann[commonannotations.NodeUIDAnnotation] = "old-uid"
+			cr.SetAnnotations(ann)
+			Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, cr)).To(Succeed())
+			})
+
+			r := &NodeHealthCheckReconciler{Client: k8sClient, Log: controllerruntime.Log, Recorder: fakeRecorder}
+			rm := resources.NewManager(k8sClient, ctx, controllerruntime.Log, false, nil, fakeRecorder)
+			template := newTestRemediationTemplateCR(InfraRemediationKind, firstTemplateRef.Namespace, firstTemplateRef.Name)
+
+			wait, requeueIn, err := r.waitForReplacedNodeCR(node, nhc, rm, template, ptr.To(time.Minute))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(wait).To(BeTrue())
+			Expect(requeueIn).To(HaveValue(Equal(time.Minute + time.Second)))
+			Expect(nhc.Status.UnhealthyNodes).To(BeEmpty())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), cr)).To(Succeed())
+			Expect(cr.GetAnnotations()).ToNot(HaveKey(commonannotations.NhcTimedOut))
+		})
+
+		DescribeTable("waitForReplacedNodeCR after the timeout", func(succeeded bool, expectTimeoutAnnotation bool) {
+			nhc := newNodeHealthCheck()
+			firstTemplateRef := nhc.Spec.RemediationTemplate
+			secondTemplateRef := firstTemplateRef.DeepCopy()
+			secondTemplateRef.Kind = "Metal3RemediationTemplate"
+			nhc.Spec.RemediationTemplate = nil
+			nhc.Spec.EscalatingRemediations = []v1alpha1.EscalatingRemediation{
+				{RemediationTemplate: *firstTemplateRef, Order: 0},
+				{RemediationTemplate: *secondTemplateRef, Order: 1},
+			}
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a", UID: "new-uid"}}
+
+			cr := newRemediationCRForNHC(node.Name, nhc)
+			ann := cr.GetAnnotations()
+			ann[commonannotations.NodeUIDAnnotation] = "old-uid"
+			cr.SetAnnotations(ann)
+			cr.SetFinalizers([]string{"medik8s.io/dummy"})
+			Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), cr)).To(Succeed())
+				cr.SetFinalizers(nil)
+				Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+			})
+			if succeeded {
+				Expect(k8sClient.Status().Update(ctx, updateStatusCondition(cr))).To(Succeed())
+			}
+			Expect(k8sClient.Delete(ctx, cr)).To(Succeed())
+
+			r := &NodeHealthCheckReconciler{Client: k8sClient, Log: controllerruntime.Log, Recorder: fakeRecorder}
+			rm := resources.NewManager(k8sClient, ctx, controllerruntime.Log, false, nil, fakeRecorder)
+			template := newTestRemediationTemplateCR(InfraRemediationKind, firstTemplateRef.Namespace, firstTemplateRef.Name)
+
+			wait, requeueIn, err := r.waitForReplacedNodeCR(node, nhc, rm, template, ptr.To(time.Duration(0)))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(wait).To(BeTrue())
+			Expect(requeueIn).To(HaveValue(Equal(time.Second)))
+			Expect(nhc.Status.UnhealthyNodes).To(HaveLen(1))
+			Expect(nhc.Status.UnhealthyNodes[0].Remediations).To(HaveLen(1))
+			Expect(nhc.Status.UnhealthyNodes[0].Remediations[0].TimedOut).ToNot(BeNil())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), cr)).To(Succeed())
+			_, hasTimeoutAnnotation := cr.GetAnnotations()[commonannotations.NhcTimedOut]
+			Expect(hasTimeoutAnnotation).To(Equal(expectTimeoutAnnotation))
+		},
+			Entry("signals it to the remediator", false, true),
+			Entry("doesn't signal it when remediation succeeded", true, false),
+		)
+	})
+
 	Context("Reconciliation", func() {
 		const (
 			unhealthyNodeName = "unhealthy-worker-node-1"
@@ -1539,11 +1716,7 @@ var _ = Describe("Node Health Check CR", func() {
 				Expect(k8sClient.Delete(context.Background(), node))
 			}
 
-			markCR := func(succeededStatus metav1.ConditionStatus) *unstructured.Unstructured {
-				By("marking CR for permanent node deletion expected")
-				cr := findRemediationCRForNHC("unhealthy-worker-node-1", underTest)
-				Expect(cr).ToNot(BeNil())
-
+			setNodeDeletionExpected := func(cr *unstructured.Unstructured, succeededStatus metav1.ConditionStatus) {
 				conditions := []interface{}{
 					map[string]interface{}{
 						"type":               commonconditions.SucceededType,
@@ -1557,7 +1730,14 @@ var _ = Describe("Node Health Check CR", func() {
 					},
 				}
 				unstructured.SetNestedSlice(cr.Object, conditions, "status", "conditions")
-				Expect(k8sClient.Status().Update(context.Background(), cr))
+				Expect(k8sClient.Status().Update(context.Background(), cr)).To(Succeed())
+			}
+
+			markCR := func(succeededStatus metav1.ConditionStatus) *unstructured.Unstructured {
+				By("marking CR for permanent node deletion expected")
+				cr := findRemediationCRForNHC("unhealthy-worker-node-1", underTest)
+				Expect(cr).ToNot(BeNil())
+				setNodeDeletionExpected(cr, succeededStatus)
 				return cr
 			}
 
@@ -1599,6 +1779,218 @@ var _ = Describe("Node Health Check CR", func() {
 				Expect(cr).ToNot(BeNil())
 				deleteNode()
 				expectCRDeletion(cr)
+			})
+
+			When("the node is replaced by another one with the same name while NHC is paused", func() {
+				var oldCR *unstructured.Unstructured
+
+				setPauseRequests := func(pauseRequests ...string) {
+					Eventually(func(g Gomega) {
+						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+						underTest.Spec.PauseRequests = pauseRequests
+						g.Expect(k8sClient.Update(context.Background(), underTest)).To(Succeed())
+					}, "5s", "200ms").Should(Succeed())
+				}
+
+				replaceNode := func() *v1.Node {
+					setPauseRequests("node replacement")
+					Eventually(func(g Gomega) {
+						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+						g.Expect(underTest.Status.Phase).To(Equal(v1alpha1.PhasePaused))
+					}, "5s", "200ms").Should(Succeed())
+					deleteNode()
+					By("creating a new node with the same name")
+					node := newNode(unhealthyNodeName, v1.NodeReady, v1.ConditionUnknown, false, true).(*v1.Node)
+					createObjects(node)
+					Expect(string(node.GetUID())).ToNot(Equal(oldCR.GetAnnotations()[commonannotations.NodeUIDAnnotation]))
+					setPauseRequests()
+					return node
+				}
+
+				expectNewCR := func(node *v1.Node) {
+					By("waiting for a new CR for the new node")
+					Eventually(func(g Gomega) {
+						newCR := findRemediationCRForNHC(unhealthyNodeName, underTest)
+						g.Expect(newCR).ToNot(BeNil())
+						g.Expect(newCR.GetUID()).ToNot(Equal(oldCR.GetUID()))
+						g.Expect(newCR.GetAnnotations()).To(HaveKeyWithValue(commonannotations.NodeUIDAnnotation, string(node.GetUID())))
+						g.Expect(getRemediationsCount(underTest)).To(Equal(1))
+
+						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+						g.Expect(underTest.Status.UnhealthyNodes).To(HaveLen(1))
+						g.Expect(underTest.Status.UnhealthyNodes[0].Remediations).To(HaveLen(1))
+						remediation := underTest.Status.UnhealthyNodes[0].Remediations[0]
+						g.Expect(remediation.Resource.UID).To(Equal(newCR.GetUID()))
+						g.Expect(remediation.Started.Time).To(BeTemporally("==", newCR.GetCreationTimestamp().Time))
+						g.Expect(remediation.TimedOut).To(BeNil())
+					}, "5s", "200ms").Should(Succeed())
+				}
+
+				ensureCRKept := func() {
+					By("ensuring that the old CR is kept")
+					Consistently(func(g Gomega) {
+						cr := findRemediationCRForNHC(unhealthyNodeName, underTest)
+						g.Expect(cr).ToNot(BeNil())
+						g.Expect(cr.GetUID()).To(Equal(oldCR.GetUID()))
+						g.Expect(cr.GetDeletionTimestamp()).To(BeNil())
+					}, "3s", "200ms").Should(Succeed())
+				}
+
+				JustBeforeEach(func() {
+					Eventually(func() *unstructured.Unstructured {
+						oldCR = findRemediationCRForNHC(unhealthyNodeName, underTest)
+						return oldCR
+					}, "10s", "200ms").ShouldNot(BeNil())
+				})
+
+				It("it should replace the CR", func() {
+					node := replaceNode()
+					expectNewCR(node)
+				})
+
+				expectNewCRWhenOldOneIsGone := func() {
+					By("simulating remediator by putting a finalizer on the remediation CR")
+					oldCR.SetFinalizers([]string{"medik8s.io/dummy"})
+					Expect(k8sClient.Update(context.Background(), oldCR)).To(Succeed())
+
+					clearEvents()
+					node := replaceNode()
+
+					By("waiting for the deletion of the old CR")
+					Eventually(func(g Gomega) {
+						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(oldCR), oldCR)).To(Succeed())
+						g.Expect(oldCR.GetDeletionTimestamp()).ToNot(BeNil())
+					}, "5s", "200ms").Should(Succeed())
+
+					verifyEvent(v1.EventTypeNormal, utils.EventReasonRemediationSkipped, fmt.Sprintf("Postponed remediation of node %s, because the remediation CR of a replaced node with the same name isn't gone yet", unhealthyNodeName))
+
+					By("ensuring that the old CR isn't used for the new node")
+					Consistently(func(g Gomega) {
+						g.Expect(getRemediationsCount(underTest)).To(Equal(1))
+						g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+						g.Expect(underTest.Status.UnhealthyNodes).To(HaveLen(1))
+						g.Expect(underTest.Status.UnhealthyNodes[0].Remediations).To(BeEmpty())
+					}, "3s", "200ms").Should(Succeed())
+
+					By("simulating remediator finished by removing finalizer")
+					oldCR.SetFinalizers(nil)
+					Expect(k8sClient.Update(context.Background(), oldCR)).To(Succeed())
+					expectNewCR(node)
+				}
+
+				Context("with spec.remediationTemplate", func() {
+					BeforeEach(func() {
+						underTest.Spec.RemediationTemplate = underTest.Spec.EscalatingRemediations[0].RemediationTemplate.DeepCopy()
+						underTest.Spec.EscalatingRemediations = nil
+					})
+
+					It("it should create a new CR when the old one is gone", func() {
+						expectNewCRWhenOldOneIsGone()
+					})
+				})
+
+				Context("with the timeout of the last escalating remediation being over", func() {
+					BeforeEach(func() {
+						underTest.Spec.EscalatingRemediations[0].Timeout = metav1.Duration{Duration: 2 * time.Second}
+					})
+
+					It("it should create a new CR when the old one is gone", func() {
+						expectNewCRWhenOldOneIsGone()
+					})
+				})
+
+				It("it should wait for success of the old CR when node deletion is expected", func() {
+					oldCR = markCR(metav1.ConditionFalse)
+					node := replaceNode()
+					ensureCRKept()
+					markCR(metav1.ConditionTrue)
+					expectNewCR(node)
+				})
+
+				It("it should keep a CR without node UID", func() {
+					ann := oldCR.GetAnnotations()
+					delete(ann, commonannotations.NodeUIDAnnotation)
+					oldCR.SetAnnotations(ann)
+					Expect(k8sClient.Update(context.Background(), oldCR)).To(Succeed())
+
+					replaceNode()
+					ensureCRKept()
+				})
+
+				Context("with a second escalating remediation", func() {
+					BeforeEach(func() {
+						secondTemplateRef := underTest.Spec.EscalatingRemediations[0].RemediationTemplate.DeepCopy()
+						secondTemplateRef.Kind = "Metal3RemediationTemplate"
+						secondTemplateRef.Name = "ok"
+						secondTemplateRef.Namespace = MachineNamespace
+						underTest.Spec.EscalatingRemediations[0].Timeout = metav1.Duration{Duration: 4 * time.Second}
+						underTest.Spec.EscalatingRemediations = append(underTest.Spec.EscalatingRemediations, v1alpha1.EscalatingRemediation{
+							RemediationTemplate: *secondTemplateRef,
+							Order:               1,
+							Timeout:             metav1.Duration{Duration: 5 * time.Minute},
+						})
+					})
+
+					expectSecondRemediation := func(node *v1.Node) {
+						By("waiting for the second remediation of the new node")
+						Eventually(func(g Gomega) {
+							secondCR := findRemediationCRForNHCSecondRemediation(unhealthyNodeName, underTest)
+							g.Expect(secondCR).ToNot(BeNil())
+							g.Expect(secondCR.GetAnnotations()).To(HaveKeyWithValue(commonannotations.NodeUIDAnnotation, string(node.GetUID())))
+
+							g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+							g.Expect(underTest.Status.UnhealthyNodes).To(HaveLen(1))
+							remediations := underTest.Status.UnhealthyNodes[0].Remediations
+							g.Expect(remediations).To(HaveLen(2))
+							g.Expect(remediations[0].Resource.UID).To(Equal(oldCR.GetUID()))
+							g.Expect(remediations[0].TimedOut).ToNot(BeNil())
+							g.Expect(remediations[1].Resource.UID).To(Equal(secondCR.GetUID()))
+							g.Expect(remediations[1].TimedOut).To(BeNil())
+						}, "10s", "200ms").Should(Succeed())
+					}
+
+					It("it should try the second remediation when the old CR isn't gone in time", func() {
+						oldCR.SetFinalizers([]string{"medik8s.io/dummy"})
+						Expect(k8sClient.Update(context.Background(), oldCR)).To(Succeed())
+
+						node := replaceNode()
+						expectSecondRemediation(node)
+
+						By("ensuring that the second remediation started after the timeout only")
+						Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(oldCR), oldCR)).To(Succeed())
+						Expect(oldCR.GetDeletionTimestamp()).ToNot(BeNil())
+						Expect(oldCR.GetAnnotations()).To(HaveKey(commonannotations.NhcTimedOut))
+						secondCR := findRemediationCRForNHCSecondRemediation(unhealthyNodeName, underTest)
+						Expect(secondCR.GetCreationTimestamp().Time).To(BeTemporally(">=", oldCR.GetDeletionTimestamp().Add(4*time.Second)))
+
+						oldCR.SetFinalizers(nil)
+						Expect(k8sClient.Update(context.Background(), oldCR)).To(Succeed())
+					})
+
+					It("it should not restart remediation when the old CR with expected node deletion succeeds later", func() {
+						// not failed yet, otherwise the second remediation starts before the node is replaced
+						oldCR = markCR(metav1.ConditionUnknown)
+						node := replaceNode()
+						expectSecondRemediation(node)
+						secondCR := findRemediationCRForNHCSecondRemediation(unhealthyNodeName, underTest)
+						setNodeDeletionExpected(secondCR, metav1.ConditionUnknown)
+
+						markCR(metav1.ConditionTrue)
+						Eventually(func() bool {
+							return errors.IsNotFound(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(oldCR), oldCR))
+						}, "5s", "200ms").Should(BeTrue())
+
+						Consistently(func(g Gomega) {
+							g.Expect(findRemediationCRForNHC(unhealthyNodeName, underTest)).To(BeNil())
+							currentCR := findRemediationCRForNHCSecondRemediation(unhealthyNodeName, underTest)
+							g.Expect(currentCR).ToNot(BeNil())
+							g.Expect(currentCR.GetUID()).To(Equal(secondCR.GetUID()))
+							g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(underTest), underTest)).To(Succeed())
+							g.Expect(underTest.Status.UnhealthyNodes).To(HaveLen(1))
+							g.Expect(underTest.Status.UnhealthyNodes[0].Remediations).To(HaveLen(2))
+						}, "3s", "200ms").Should(Succeed())
+					})
+				})
 			})
 		})
 

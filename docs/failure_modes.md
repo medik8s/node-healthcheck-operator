@@ -47,6 +47,8 @@ Each item below is: **what you notice** → **typical reason** → **where to lo
 5. **Orphan remediation CR after node renamed / removed**  
    - **Node no longer in the selected set** but CR remains → **orphan cleanup** runs; if the remediator expects **permanent node deletion**, cleanup may wait for **Succeeded** before deleting the CR.  
      *Look at:* remediation **conditions** (**Permanent node deletion expected** pattern from shared medik8s condition types), node existence vs selector.
+   - **Node replaced by another one with the same name** → the old CR is handled like an orphan. If the new node is unhealthy, the same remediator starts only after the old CR is **gone**. With **escalating remediations** the next remediator, if any, takes over after the **timeout**, counted from the old CR's **deletionTimestamp**.  
+     *Look at:* CR annotation **`remediation.medik8s.io/node-uid`** vs the node's **`metadata.uid`**, CR **`metadata.deletionTimestamp`** and **finalizers**.
 
 6. **Cannot change `NodeHealthCheck` spec or delete it**  
    - **Validating webhook:** While **`unhealthyNodes`** still lists **active remediations** (non-empty **remediations**), **selector**, **remediation template**, and **escalating remediations** updates are **rejected**, and **delete** is **rejected**.  
