@@ -32,9 +32,14 @@ func UpdateStatusRemediationStarted(node *corev1.Node, nhc *remediationv1alpha1.
 		if unhealthyNode.Name == node.Name {
 			foundNode = true
 			foundRem := false
-			for _, rem := range unhealthyNode.Remediations {
+			for i, rem := range unhealthyNode.Remediations {
 				if rem.Resource.GroupVersionKind() == remediationCR.GroupVersionKind() {
 					foundRem = true
+					isSameTemplate := rem.TemplateName == "" || rem.TemplateName == templateName
+					if isSameTemplate && rem.Resource.UID != remediationCR.GetUID() {
+						// the CR was replaced by a new one, whose timeout must not depend on the old one
+						unhealthyNode.Remediations[i] = &remediation
+					}
 					break
 				}
 			}

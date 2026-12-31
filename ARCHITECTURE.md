@@ -27,7 +27,7 @@ This document explains **how the Node Health Check operator is structured**: wha
    - **Classify node health:** For each node, apply **`unhealthyConditions`** with **OR** semantics and **duration** measured from the condition’s **`lastTransitionTime`**. Nodes can be **healthy**, **soon-to-be unhealthy** (requeue when duration elapses), or **matching unhealthy**. Nodes handled by the **termination MHC** path are treated as **healthy** from NHC’s perspective.
    - **Cluster upgrade gate:** If the **upgrade checker** reports an ongoing upgrade (OpenShift-oriented signals), **postpone new remediations** and requeue on a short timer. If the checker errors, the code **continues** as if not upgrading.
    - **Pause gate:** If **`spec.pauseRequests`** is non-empty, **do not start new remediations** (in-flight remediations are not cancelled here).
-   - **Orphan remediation cleanup:** Remove remediation CRs that **no longer have a node** in the selected set, with special handling when **permanent node deletion** is expected until remediation reports **Succeeded**.
+   - **Orphan remediation cleanup:** Remove remediation CRs that **no longer have a node** in the selected set, or whose node was **replaced by another one with the same name** (different UID), with special handling when **permanent node deletion** is expected until remediation reports **Succeeded**.
    - **Healthy nodes:** For nodes that no longer match unhealthy rules, **delete** or **finish** remediation CRs as appropriate, update **`unhealthyNodes`** / metrics, and track timestamps when conditions became healthy but CRs are still deleting.
    - **Counts:** Update **observed** and **healthy** node counts in status.
    - **If there are matching unhealthy nodes:**

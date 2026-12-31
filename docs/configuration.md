@@ -209,6 +209,8 @@ Manual Intervention:
 
 A negative value for healthyDelay has a special meaning: it tells NHC to never automatically consider the node healthy and to never automatically delete the remediation. This requires manual intervention to clear the remediation and allow the node to fully rejoin the cluster.
 
+healthyDelay doesn't apply to nodes which are gone: when a node is deleted, or replaced by another one with the same name, NHC cleans up its remediation regardless of this setting. There are two exceptions: a remediation CR without the `remediation.medik8s.io/node-uid` annotation is kept when the node was replaced, and a CR with the `PermanentNodeDeletionExpected` condition is kept until the remediation succeeds. If the new node is healthy, healthyDelay still applies to these two.
+
 There are two methods for manual intervention:
 
 - Method 1: Modifying the NodeHealthCheck CR (Affects all delayed nodes under this CR)

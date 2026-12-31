@@ -9,9 +9,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	remediationv1alpha1 "github.com/medik8s/node-healthcheck-operator/v5/api/v1alpha1"
+	"github.com/medik8s/node-healthcheck-operator/v5/internal/controller/utils/annotations"
 	"github.com/medik8s/node-healthcheck-operator/v5/internal/metrics"
 )
 
@@ -106,5 +109,70 @@ func TestUpdateStatusNodeHealthy_MetricsUseNodeName(t *testing.T) {
 	// Verify the node was removed from unhealthy nodes
 	if len(nhc.Status.UnhealthyNodes) != 0 {
 		t.Errorf("expected unhealthy nodes to be empty, got %d", len(nhc.Status.UnhealthyNodes))
+	}
+}
+
+func TestUpdateStatusRemediationStarted_ExistingRemediation(t *testing.T) {
+	const (
+		nodeName   = "worker-1"
+		apiVersion = "test.medik8s.io/v1"
+	)
+	oldStarted := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	newStarted := metav1.NewTime(time.Now().Truncate(time.Second))
+
+	tests := []struct {
+		name             string
+		existingTemplate string
+		crKind           string
+		crUID            types.UID
+		expectedUIDs     []types.UID
+	}{
+		{name: "same CR", existingTemplate: "template-a", crKind: "KindA", crUID: "old", expectedUIDs: []types.UID{"old"}},
+		{name: "new CR of the same template", existingTemplate: "template-a", crKind: "KindA", crUID: "new", expectedUIDs: []types.UID{"new"}},
+		{name: "new CR, existing remediation without template name", existingTemplate: "", crKind: "KindA", crUID: "new", expectedUIDs: []types.UID{"new"}},
+		{name: "new CR of another template with the same kind", existingTemplate: "template-b", crKind: "KindA", crUID: "new", expectedUIDs: []types.UID{"old"}},
+		{name: "new CR of another kind", existingTemplate: "template-b", crKind: "KindB", crUID: "new", expectedUIDs: []types.UID{"old", "new"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+			nhc := &remediationv1alpha1.NodeHealthCheck{
+				Status: remediationv1alpha1.NodeHealthCheckStatus{
+					UnhealthyNodes: []*remediationv1alpha1.UnhealthyNode{{
+						Name: nodeName,
+						Remediations: []*remediationv1alpha1.Remediation{{
+							Resource:     corev1.ObjectReference{APIVersion: apiVersion, Kind: "KindA", UID: "old"},
+							Started:      oldStarted,
+							TimedOut:     &oldStarted,
+							TemplateName: tt.existingTemplate,
+						}},
+					}},
+				},
+			}
+			cr := &unstructured.Unstructured{}
+			cr.SetAPIVersion(apiVersion)
+			cr.SetKind(tt.crKind)
+			cr.SetUID(tt.crUID)
+			cr.SetCreationTimestamp(newStarted)
+			cr.SetAnnotations(map[string]string{annotations.TemplateNameAnnotation: "template-a"})
+
+			UpdateStatusRemediationStarted(node, nhc, cr)
+
+			remediations := nhc.Status.UnhealthyNodes[0].Remediations
+			if len(remediations) != len(tt.expectedUIDs) {
+				t.Fatalf("expected %d remediations, got %d", len(tt.expectedUIDs), len(remediations))
+			}
+			for i, rem := range remediations {
+				if rem.Resource.UID != tt.expectedUIDs[i] {
+					t.Errorf("remediation %d: expected UID %q, got %q", i, tt.expectedUIDs[i], rem.Resource.UID)
+				}
+				if rem.Resource.UID == "old" && (!rem.Started.Equal(&oldStarted) || rem.TimedOut == nil) {
+					t.Errorf("remediation %d: start time or timeout of the existing remediation changed: %+v", i, rem)
+				}
+				if rem.Resource.UID == "new" && (!rem.Started.Equal(&newStarted) || rem.TimedOut != nil) {
+					t.Errorf("remediation %d: start time or timeout of the old CR used for the new one: %+v", i, rem)
+				}
+			}
+		})
 	}
 }
